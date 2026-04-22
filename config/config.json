@@ -1,0 +1,26 @@
+{
+  "development": {
+    "username": "sitimdu",
+    "password": "StrongPass123",
+    "database": "tugas_skripsi",
+    "host": "127.0.0.1",
+    "dialect": "postgres",
+    "logging": false
+  },
+  "test": {
+    "username": "sitimdu",
+    "password": "StrongPass123",
+    "database": "tugas_skripsi_test",
+    "host": "127.0.0.1",
+    "dialect": "postgres",
+    "logging": false
+  },
+  "production": {
+    "username": "sitimdu",
+    "password": "StrongPass123",
+    "database": "tugas_skripsi_prod",
+    "host": "127.0.0.1",
+    "dialect": "postgres",
+    "logging": false
+  }
+}

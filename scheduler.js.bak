@@ -1,0 +1,139 @@
+﻿'use strict';
+const cron = require('node-cron');
+const { sequelize } = require('./models');
+
+// Jalankan setiap hari jam 00:00
+cron.schedule('0 0 * * *', async () => {
+  console.log('[CRON] Menjalankan cleanup laporan ditolak...');
+  try {
+    // Hapus laporan PK yang ditolak kepala > 30 hari
+    const [, deletedPK] = await sequelize.query(
+      `DELETE FROM laporan
+       WHERE laporan_id IN (
+         SELECT l.laporan_id FROM laporan l
+         JOIN detail_laporan_pk dpk ON dpk.laporan_id = l.laporan_id
+         WHERE dpk.approval_status = 'ditolak'
+           AND l.updated_at < NOW() - INTERVAL '30 days'
+       )
+       RETURNING laporan_id`,
+      { type: sequelize.QueryTypes.DELETE }
+    );
+
+    // Hapus laporan PK yang ditolak admin > 30 hari
+    const [, deletedPKAdmin] = await sequelize.query(
+      `DELETE FROM laporan
+       WHERE jenis_laporan = 'potensi_konflik'
+         AND status_validasi = 'ditolak'
+         AND updated_at < NOW() - INTERVAL '30 days'
+       RETURNING laporan_id`,
+      { type: sequelize.QueryTypes.DELETE }
+    );
+
+    // Hapus laporan SD yang ditolak admin > 30 hari
+    const [, deletedSD] = await sequelize.query(
+      `DELETE FROM laporan
+       WHERE jenis_laporan = 'situasi_daerah'
+         AND status_validasi = 'ditolak'
+         AND updated_at < NOW() - INTERVAL '30 days'
+       RETURNING laporan_id`,
+      { type: sequelize.QueryTypes.DELETE }
+    );
+
+    console.log('[CRON] Cleanup selesai.');
+  } catch (err) {
+    console.error('[CRON] Error cleanup laporan:', err.message);
+  }
+});
+
+console.log('[CRON] Scheduler cleanup laporan ditolak aktif (setiap hari jam 00:00)');
+// ── Auto Close & Warning Tindak Lanjut ──────────────────────────────────────
+const { v4: uuidv4 } = require('uuid');
+
+async function checkAndProcessLaporan() {
+  const t = await sequelize.transaction();
+  try {
+    const laporan = await sequelize.query(
+      `SELECT DISTINCT ON (l.laporan_id)
+         l.laporan_id,
+         l.judul_laporan,
+         i.instruksi_id,
+         i.nik          AS nik_admin,
+         dl.created_by_nik AS nik_operator,
+         EXTRACT(EPOCH FROM (NOW() - i.created_at)) / 86400 AS hari_sejak_instruksi
+       FROM laporan l
+       JOIN instruksi_tindaklanjut i ON i.laporan_id = l.laporan_id
+       LEFT JOIN detail_laporan_pk dl ON dl.laporan_id = l.laporan_id
+       WHERE l.status_penanganan = 'dalam_proses'
+         AND l.jenis_laporan = 'potensi_konflik'
+       ORDER BY l.laporan_id, i.created_at DESC`,
+      { type: sequelize.QueryTypes.SELECT, transaction: t }
+    );
+
+    for (const row of laporan) {
+      const { laporan_id, judul_laporan, instruksi_id, nik_admin, nik_operator, hari_sejak_instruksi } = row;
+      const hari = parseFloat(hari_sejak_instruksi);
+
+      const [uploadCheck] = await sequelize.query(
+        `SELECT COUNT(*) as total FROM file_tindak_lanjut WHERE instruksi_id = :instruksi_id`,
+        { replacements: { instruksi_id }, type: sequelize.QueryTypes.SELECT, transaction: t }
+      );
+      if (parseInt(uploadCheck.total) > 0) continue;
+
+      if (hari >= 60) {
+        await sequelize.query(
+          `UPDATE laporan SET status_penanganan = 'selesai', updated_at = NOW() WHERE laporan_id = :laporan_id`,
+          { replacements: { laporan_id }, transaction: t }
+        );
+        await sequelize.query(
+          `INSERT INTO notifikasi (notif_id, nik, tipe, judul, pesan, link_target, is_read, created_at)
+           VALUES (:id, :nik, 'force_close', 'Laporan Ditutup Otomatis', :pesan, :link, false, NOW())`,
+          { replacements: { id: uuidv4(), nik: nik_admin, pesan: `Laporan "${judul_laporan}" ditutup otomatis karena operator tidak mengupload tindak lanjut selama 60 hari sejak instruksi ditetapkan.`, link: `/admin/laporan/${laporan_id}` }, transaction: t }
+        );
+        if (nik_operator) {
+          await sequelize.query(
+            `INSERT INTO notifikasi (notif_id, nik, tipe, judul, pesan, link_target, is_read, created_at)
+             VALUES (:id, :nik, 'force_close', 'Laporan Ditutup Otomatis', :pesan, :link, false, NOW())`,
+            { replacements: { id: uuidv4(), nik: nik_operator, pesan: `Laporan "${judul_laporan}" ditutup otomatis karena tidak ada upload tindak lanjut selama 60 hari sejak instruksi ditetapkan.`, link: `/potensi-konflik/${laporan_id}` }, transaction: t }
+          );
+        }
+        console.log(`[AutoClose] CLOSED: ${judul_laporan} (${hari.toFixed(0)} hari)`);
+
+      } else if (hari >= 30) {
+        const [warningCheck] = await sequelize.query(
+          `SELECT COUNT(*) as total FROM notifikasi WHERE nik = :nik AND tipe = 'warning_tindaklanjut' AND link_target = :link`,
+          { replacements: { nik: nik_admin, link: `/admin/laporan/${laporan_id}` }, type: sequelize.QueryTypes.SELECT, transaction: t }
+        );
+        if (parseInt(warningCheck.total) > 0) continue;
+
+        const sisaHari = Math.ceil(60 - hari);
+        await sequelize.query(
+          `INSERT INTO notifikasi (notif_id, nik, tipe, judul, pesan, link_target, is_read, created_at)
+           VALUES (:id, :nik, 'warning_tindaklanjut', 'Laporan Belum Ada Tindak Lanjut', :pesan, :link, false, NOW())`,
+          { replacements: { id: uuidv4(), nik: nik_admin, pesan: `Laporan "${judul_laporan}" sudah ${Math.floor(hari)} hari tanpa upload tindak lanjut dari operator. Akan ditutup otomatis dalam ${sisaHari} hari lagi.`, link: `/admin/laporan/${laporan_id}` }, transaction: t }
+        );
+        if (nik_operator) {
+          await sequelize.query(
+            `INSERT INTO notifikasi (notif_id, nik, tipe, judul, pesan, link_target, is_read, created_at)
+             VALUES (:id, :nik, 'warning_tindaklanjut', 'Segera Upload Tindak Lanjut', :pesan, :link, false, NOW())`,
+            { replacements: { id: uuidv4(), nik: nik_operator, pesan: `Instruksi tindak lanjut untuk laporan "${judul_laporan}" sudah ${Math.floor(hari)} hari belum direspon. Harap segera upload dalam ${sisaHari} hari atau laporan akan ditutup otomatis.`, link: `/potensi-konflik/${laporan_id}` }, transaction: t }
+          );
+        }
+        console.log(`[AutoClose] WARNING: ${judul_laporan} (${hari.toFixed(0)} hari, sisa ${sisaHari} hari)`);
+      }
+    }
+
+    await t.commit();
+    console.log(`[AutoClose] Selesai: ${new Date().toISOString()}`);
+  } catch (err) {
+    await t.rollback();
+    console.error('[AutoClose] Error:', err.message);
+  }
+}
+
+cron.schedule('0 1 * * *', () => {
+  console.log('[AutoClose] Scheduler berjalan...');
+  checkAndProcessLaporan();
+});
+
+module.exports = { checkAndProcessLaporan };
+console.log('[AutoClose] Scheduler auto-close laporan aktif (setiap hari jam 01:00)');
